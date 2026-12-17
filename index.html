@@ -70,6 +70,10 @@ input{width:100%;font:500 18px/1.3 "M PLUS Rounded 1c",sans-serif;padding:12px 1
 .toast em{font-style:normal;color:#ffd23f}
 @keyframes tin{from{transform:translateY(-20px);opacity:0}}
 [hidden]{display:none!important}
+.maxrow label .empty{margin-left:8px;font-weight:500}
+.maxrow{margin-top:6px}.maxrow input{margin-bottom:4px}
+.maxrow .hint{margin:0;color:var(--red);font-weight:800}
+.maxrow .hint:empty{display:none}
 .plist{list-style:none;margin:0;padding:0;display:grid;gap:6px;max-height:60vh;overflow-y:auto}
 .plist li{border:2px solid var(--line);border-radius:12px;padding:8px 10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center}
 .plist li.ban{opacity:.6;border-style:dashed}
@@ -122,7 +126,12 @@ input{width:100%;font:500 18px/1.3 "M PLUS Rounded 1c",sans-serif;padding:12px 1
       <div class="btns">
         <button class="big" id="drawBtn">次の番号を抽選</button>
         <button id="startBtn">ビンゴを開始する</button>
-        <button class="ghost" id="resetBtn">新しいゲームにする（カードを配り直し）</button>
+        <div class="maxrow">
+          <label for="maxIn">最大の番号（25〜99）<span class="empty" id="maxNow"></span></label>
+          <input id="maxIn" type="number" inputmode="numeric" min="25" max="99" step="1" value="75">
+          <p class="hint" id="maxErr"></p>
+        </div>
+        <button class="ghost" id="resetBtn">この最大数で配り直す（新しいゲーム）</button>
       </div>
     </section>
 
@@ -166,15 +175,17 @@ const L = 'BINGO';
 const DEMO = CONFIG.apiKey.startsWith('YOUR');
 const HOST = location.hash === '#host';
 let api, uid = null, myName = '';
-let S = { round: '', status: 'waiting', drawn: [] }, claims = [], players = [], banned = [], plArm = null, seenMe = false;
+let S = { round: '', status: 'waiting', drawn: [], max: 75 }, claims = [], players = [], banned = [], plArm = null, seenMe = false;
 let prevLen = -1, gotState = false, gotClaims = false, announced = new Set(), myBingoShown = false, claimBusy = false, busy = false, resetArm = null;
 
 // ---------- カード生成（uid とゲームIDから必ず同じカードになる） ----------
 function hash(s){let h=2166136261;for(const c of s){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0}
 function rng(a){return()=>{a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
-function makeCard(seed){const r=rng(hash(seed)),cols=[];for(let c=0;c<5;c++){const p=[];for(let n=c*15+1;n<=c*15+15;n++)p.push(n);for(let i=p.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[p[i],p[j]]=[p[j],p[i]]}cols.push(p.slice(0,5))}cols[2][2]=0;return cols}
+const MIN_MAX=25,MAX_MAX=99;
+const colLo=(c,max)=>Math.floor(c*max/5); // 列cは colLo(c)+1 〜 colLo(c+1)
+function makeCard(seed,max){max=max||S.max;const r=rng(hash(seed)),cols=[];for(let c=0;c<5;c++){const p=[];for(let n=colLo(c,max)+1;n<=colLo(c+1,max);n++)p.push(n);for(let i=p.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[p[i],p[j]]=[p[j],p[i]]}cols.push(p.slice(0,5))}cols[2][2]=0;return cols}
 const LINES=(()=>{const a=[],k=[0,1,2,3,4];for(let i=0;i<5;i++){a.push(k.map(j=>[i,j]));a.push(k.map(j=>[j,i]))}a.push(k.map(j=>[j,j]));a.push(k.map(j=>[j,4-j]));return a})();
-const letter = n => L[Math.floor((n-1)/15)];
+const letter = n => {let c=0;while(c<4&&n>colLo(c+1,S.max))c++;return L[c]};
 function score(card, set){
   const hit=(c,r)=>card[c][r]===0||set.has(card[c][r]);let bingo=0,reach=0;const inLine=new Set(),reachCell=new Set();
   for(const ln of LINES){const n=ln.filter(([c,r])=>hit(c,r)).length;
@@ -191,7 +202,8 @@ function verify(c){
   return firstBingoAt(makeCard(c.uid+'|'+c.round),S.drawn)===k;
 }
 const ms = t => t ? (typeof t.toMillis==='function'?t.toMillis():Number(t)) : Date.now();
-const cleanName = s => String(s||'').replace(/\s+/g,' ').trim().slice(0,20);
+const cleanName = s => String(s||'').normalize('NFKC').replace(/\s+/g,' ').trim().slice(0,20);
+const badName = n => /\//.test(n)||n==='.'||n==='..'||/^__.*__$/.test(n);
 
 // ---------- 画面描画 ----------
 function setNote(t){$('note').textContent=t}
@@ -199,7 +211,7 @@ function toast(name){const d=document.createElement('div');d.className='toast';c
 
 function render(){
   const d=S.drawn, playing=S.status==='playing';
-  $('count').textContent=d.length?`${d.length}個目 ／ 残り${75-d.length}個`:(playing?'まもなく最初の抽選です':'まだ抽選されていません');
+  $('count').textContent=d.length?`${d.length}個目 ／ 残り${S.max-d.length}個`:(playing?'まもなく最初の抽選です':'まだ抽選されていません');
   $('chips').innerHTML=d.length?d.slice().reverse().map(n=>`<span class="chip">${letter(n)}-${n}</span>`).join(''):'<span class="empty">抽選が始まると表示されます</span>';
 
   // 参加者のカード
@@ -249,8 +261,10 @@ function render(){
     $('players').textContent='参加 '+players.length+'人';
     $('stTag').textContent=playing?'開催中':'待機中';$('stTag').className='tag'+(playing?' on':'');
     $('startBtn').hidden=playing;$('drawBtn').hidden=!playing;
-    $('drawBtn').disabled=busy||d.length>=75;
-    $('drawBtn').textContent=d.length>=75?'全75個 抽選済み':'次の番号を抽選';
+    $('drawBtn').disabled=busy||d.length>=S.max;
+    $('drawBtn').textContent=d.length>=S.max?`全${S.max}個 抽選済み`:'次の番号を抽選';
+    $('maxNow').textContent=`今のゲーム：1〜${S.max}`;
+    if(document.activeElement!==$('maxIn')&&!$('maxIn').dataset.edited)$('maxIn').value=S.max;
   }
   renderPlayers();
   $('role').textContent=HOST?'主催者画面':
@@ -328,14 +342,15 @@ function showBall(animate){
   playRoll(ROLL);
   if(matchMedia('(prefers-reduced-motion:reduce)').matches){setTimeout(()=>{$('ballL').textContent=letter(n);$('ballN').textContent=n;render()},ROLL*1000);return}
   ball.classList.remove('pop');ball.classList.add('roll');let t=0;
-  const iv=setInterval(()=>{const x=1+Math.floor(Math.random()*75);$('ballL').textContent=letter(x);$('ballN').textContent=x;
+  const iv=setInterval(()=>{const x=1+Math.floor(Math.random()*S.max);$('ballL').textContent=letter(x);$('ballN').textContent=x;
     if(++t>=Math.round(ROLL*1000/70)){clearInterval(iv);ball.classList.remove('roll');void ball.offsetWidth;ball.classList.add('pop');$('ballL').textContent=letter(n);$('ballN').textContent=n;render()}},70);
 }
 function onState(s){
   s=s||{};
   const round=typeof s.round==='string'?s.round:'';
   const changed=round!==S.round;
-  S={round,status:s.status==='playing'?'playing':'waiting',drawn:Array.isArray(s.drawn)?s.drawn.filter(n=>Number.isInteger(n)&&n>=1&&n<=75):[]};
+  const max=Number.isInteger(s.max)&&s.max>=MIN_MAX&&s.max<=MAX_MAX?s.max:75;
+  S={round,max,status:s.status==='playing'?'playing':'waiting',drawn:Array.isArray(s.drawn)?s.drawn.filter(n=>Number.isInteger(n)&&n>=1&&n<=max):[]};
   if(changed){myBingoShown=false;claimBusy=false;$('over').classList.remove('show');$('cardMsg').textContent='抽選された番号は自動でマークされます'}
   const grew=gotState&&!changed&&S.drawn.length>prevLen;
   if(!gotState){gotState=true;showBall(false);prevLen=-1;render();}
@@ -405,12 +420,13 @@ function startGame(){
 }
 $('joinForm').onsubmit=async e=>{
   e.preventDefault();const n=cleanName($('nameIn').value);if(!n)return;
+  if(badName(n)){setNote('名前に「/」は使えません');return}
   $('joinBtn').disabled=true;
-  try{await api.saveName(n);myName=n;setNote('');
+  try{await api.saveName(n,myName);myName=n;setNote('');
     const mine=claims.find(c=>c.uid===uid&&c.round===S.round);
     if(mine)await api.claim({round:mine.round,name:n,drawCount:mine.drawCount});
     startGame();
-  }catch(err){setNote('登録できませんでした。通信状況を確認してもう一度お試しください')}
+  }catch(err){setNote(err&&err.code==='taken'?'「'+n+'」はすでに使われています。別の名前にしてください（例：'+n+'（営業部））。ご本人の場合は主催者に連絡してください':'登録できませんでした。通信状況を確認してもう一度お試しください')}
   $('joinBtn').disabled=false;
 };
 $('loginForm').onsubmit=async e=>{
@@ -422,19 +438,22 @@ $('over').onclick=()=>$('over').classList.remove('show');
 
 // ---------- 主催者の操作 ----------
 const failWrite=()=>setNote('保存できませんでした。主催者アカウントでログインしているか確認してください');
-$('startBtn').onclick=()=>api.setState({round:S.round||('r'+Date.now()),status:'playing',drawn:S.drawn}).catch(failWrite);
+$('startBtn').onclick=()=>api.setState({round:S.round||('r'+Date.now()),max:S.max,status:'playing',drawn:S.drawn}).catch(failWrite);
 $('drawBtn').onclick=async()=>{
-  if(busy)return;const rest=[];for(let n=1;n<=75;n++)if(!S.drawn.includes(n))rest.push(n);if(!rest.length)return;
+  if(busy)return;const rest=[];for(let n=1;n<=S.max;n++)if(!S.drawn.includes(n))rest.push(n);if(!rest.length)return;
   busy=true;render();
   const n=rest[Math.floor(Math.random()*rest.length)];
-  try{await api.setState({round:S.round,status:'playing',drawn:[...S.drawn,n]})}catch(e){failWrite()}
+  try{await api.setState({round:S.round,max:S.max,status:'playing',drawn:[...S.drawn,n]})}catch(e){failWrite()}
   setTimeout(()=>{busy=false;render()},ROLL*1000+400);
 };
+$('maxIn').oninput=()=>{$('maxIn').dataset.edited='1';$('maxErr').textContent=''};
 $('resetBtn').onclick=async()=>{
-  const b=$('resetBtn'),label='新しいゲームにする（カードを配り直し）';
-  if(!resetArm){b.textContent='もう一度押すとリセット（全員のカードが変わります）';b.className='warn';resetArm=setTimeout(()=>{resetArm=null;b.textContent=label;b.className='ghost'},4000);return}
+  const b=$('resetBtn'),label='この最大数で配り直す（新しいゲーム）';
+  const max=Number($('maxIn').value);
+  if(!Number.isInteger(max)||max<MIN_MAX||max>MAX_MAX){$('maxErr').textContent='25〜99の整数を入力してください';return}
+  if(!resetArm){b.textContent=`もう一度押すと1〜${max}で配り直し（全員のカードが変わります）`;b.className='warn';resetArm=setTimeout(()=>{resetArm=null;b.textContent=label;b.className='ghost'},4000);return}
   clearTimeout(resetArm);resetArm=null;b.textContent=label;b.className='ghost';
-  api.setState({round:'r'+Date.now(),status:'waiting',drawn:[]}).catch(failWrite);
+  api.setState({round:'r'+Date.now(),max,status:'waiting',drawn:[]}).then(()=>{delete $('maxIn').dataset.edited}).catch(failWrite);
 };
 
 // ---------- データ接続 ----------
@@ -453,11 +472,21 @@ async function firebaseApi(){
     watchBanned:(cb,err)=>F.onSnapshot(F.collection(db,'banned'),q=>cb(q.docs.map(d=>({uid:d.id,...d.data()}))),err),
     watchMe:(cb,err)=>F.onSnapshot(F.doc(db,'players',auth.currentUser.uid),s=>cb(s.exists()),err),
     async isBanned(){return (await F.getDoc(F.doc(db,'banned',auth.currentUser.uid))).exists()},
-    removePlayer(id,name,ban){const b=F.writeBatch(db);b.delete(F.doc(db,'players',id));b.delete(F.doc(db,'claims',id));
+    async removePlayer(id,name,ban){const b=F.writeBatch(db);b.delete(F.doc(db,'players',id));b.delete(F.doc(db,'claims',id));
+      if(name){try{const nd=await F.getDoc(F.doc(db,'names',name));if(nd.exists()&&nd.data().uid===id)b.delete(nd.ref)}catch(e){}}
       if(ban)b.set(F.doc(db,'banned',id),{name:cleanName(name)||'参加者',at:F.serverTimestamp()});return b.commit()},
     unban:id=>F.deleteDoc(F.doc(db,'banned',id)),
     setState:s=>F.setDoc(F.doc(db,'game','state'),s),
-    saveName:n=>F.setDoc(F.doc(db,'players',auth.currentUser.uid),{name:n,at:F.serverTimestamp()}),
+    // 名前は names/{名前} に「誰の名前か」を登録して重複を防ぐ（早い者勝ち）
+    async saveName(n,old){
+      const me=auth.currentUser.uid,ref=F.doc(db,'names',n),cur=await F.getDoc(ref);
+      if(cur.exists()&&cur.data().uid!==me){const e=new Error('taken');e.code='taken';throw e}
+      const b=F.writeBatch(db);
+      if(!cur.exists())b.set(ref,{uid:me});
+      if(old&&old!==n){const o=await F.getDoc(F.doc(db,'names',old));if(o.exists()&&o.data().uid===me)b.delete(o.ref)}
+      b.set(F.doc(db,'players',me),{name:n,at:F.serverTimestamp()});
+      try{await b.commit()}catch(e){if(!cur.exists()){const again=await F.getDoc(ref);if(again.exists()&&again.data().uid!==me){const t=new Error('taken');t.code='taken';throw t}}throw e}
+    },
     async getMyName(){const s=await F.getDoc(F.doc(db,'players',auth.currentUser.uid));return s.exists()?s.data().name:''},
     claim:c=>F.setDoc(F.doc(db,'claims',auth.currentUser.uid),{round:c.round,name:c.name,drawCount:c.drawCount,at:F.serverTimestamp()})
   };
@@ -473,7 +502,7 @@ function demoApi(){
     async isBanned(){return bn.some(b=>b.uid===uidLocal)},
     async removePlayer(id,name,ban){pl=pl.filter(p=>p.uid!==id);cl=cl.filter(c=>c.uid!==id);if(ban)bn.push({uid:id,name,at:Date.now()});emit()},
     async unban(id){bn=bn.filter(b=>b.uid!==id);emit()},
-    async setState(s){st=s;setTimeout(()=>cbS({...st}),0)},async saveName(n){if(bn.some(b=>b.uid===uidLocal))throw new Error('banned');pl=pl.filter(p=>p.uid!==uidLocal);pl.push({uid:uidLocal,name:n,at:Date.now()});emit()},async getMyName(){return''},
+    async setState(s){st=s;setTimeout(()=>cbS({...st}),0)},async saveName(n){if(bn.some(b=>b.uid===uidLocal))throw new Error('banned');if(pl.some(p=>p.uid!==uidLocal&&p.name===n)){const e=new Error('taken');e.code='taken';throw e}pl=pl.filter(p=>p.uid!==uidLocal);pl.push({uid:uidLocal,name:n,at:Date.now()});emit()},async getMyName(){return''},
     async claim(c){cl=cl.filter(x=>x.uid!==uidLocal);cl.push({...c,uid:uidLocal,at:Date.now()});setTimeout(()=>cbC([...cl]),0)}};
 }
 
